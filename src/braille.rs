@@ -18,10 +18,75 @@ pub struct BrailleSeries<'a> {
     pub cpu_gradient: bool,
 }
 
+#[derive(Clone, Default)]
+pub struct YAxisLabels {
+    pub top: Option<String>,
+    pub mid: Option<String>,
+    pub bottom: Option<String>,
+}
+
+pub const Y_AXIS_GUTTER: u16 = 6; // 5-char right-aligned label + 1-char gap
+
+impl YAxisLabels {
+    pub fn percent(max_pct: f64) -> Self {
+        let max_pct = max_pct.max(1.0);
+        Self {
+            top: Some(format!("{max_pct:.0}%")),
+            mid: Some(format!("{:.0}%", max_pct * 0.5)),
+            bottom: Some("0%".into()),
+        }
+    }
+
+    pub fn rate(max_bps: f64) -> Self {
+        Self {
+            top: Some(format_axis_rate(max_bps)),
+            mid: Some(format_axis_rate(max_bps * 0.5)),
+            bottom: Some("0".into()),
+        }
+    }
+
+    pub fn rate_mirrored_bottom(max_bps: f64) -> Self {
+        Self {
+            top: None,
+            mid: Some(format_axis_rate(max_bps * 0.5)),
+            bottom: Some(format_axis_rate(max_bps)),
+        }
+    }
+}
+
+pub fn format_axis_rate(bps: f64) -> String {
+    let b = bps.max(0.0);
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    if b >= GIB {
+        let v = b / GIB;
+        if v >= 10.0 {
+            format!("{v:.0}G")
+        } else {
+            format!("{v:.1}G")
+        }
+    } else if b >= MIB {
+        let v = b / MIB;
+        if v >= 10.0 {
+            format!("{v:.0}M")
+        } else {
+            format!("{v:.1}M")
+        }
+    } else if b >= KIB {
+        format!("{:.0}K", b / KIB)
+    } else if b >= 1.0 {
+        format!("{b:.0}B")
+    } else {
+        "0".into()
+    }
+}
+
 /// High-resolution 2x4 sub-pixel Unicode Braille chart widget.
 /// Renders right-aligned samples (newest sample flush against the right edge),
-/// optional filled area or crisp line traces, vertical RGB gradients, mirrored
-/// top-down orientation (for upload waves), and subtle vertical/dotted grid guides.
+/// optional Y-axis reference labels, filled area or crisp line traces, vertical
+/// RGB gradients, mirrored top-down orientation (for upload waves), and subtle
+/// vertical/dotted grid guides.
 pub struct BrailleGraph<'a> {
     pub series: Vec<BrailleSeries<'a>>,
     pub min: f64,
@@ -29,6 +94,7 @@ pub struct BrailleGraph<'a> {
     pub flip: bool,
     pub grid: bool,
     pub cross_grid: bool,
+    pub y_labels: Option<YAxisLabels>,
     pub palette: ThemePalette,
 }
 
@@ -41,6 +107,7 @@ impl<'a> BrailleGraph<'a> {
             flip: false,
             grid: true,
             cross_grid: false,
+            y_labels: None,
             palette,
         }
     }
@@ -58,6 +125,11 @@ impl<'a> BrailleGraph<'a> {
 
     pub fn cross_grid(mut self, cross: bool) -> Self {
         self.cross_grid = cross;
+        self
+    }
+
+    pub fn y_labels(mut self, labels: YAxisLabels) -> Self {
+        self.y_labels = Some(labels);
         self
     }
 
@@ -80,8 +152,63 @@ impl<'a> BrailleGraph<'a> {
 
 impl Widget for BrailleGraph<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let w = area.width as usize;
-        let h = area.height as usize;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        // Reserve a crisp 6-cell left gutter for Y-axis references when the chart is wide enough.
+        let plot_area = if let Some(ref labels) = self.y_labels
+            && area.width >= 20
+        {
+            let h = area.height as usize;
+            let label_style = Style::default().fg(self.palette.dim.to_color());
+            let mut draw_label = |row: usize, text: &str| {
+                let fitted: String = if text.chars().count() > 5 {
+                    text.chars().take(5).collect()
+                } else {
+                    format!("{text:>5}")
+                };
+                let y = area.y + row as u16;
+                for (i, ch) in fitted.chars().enumerate() {
+                    let mut tmp = [0u8; 4];
+                    buf[(area.x + i as u16, y)]
+                        .set_symbol(ch.encode_utf8(&mut tmp))
+                        .set_style(label_style);
+                }
+            };
+
+            if h == 1 {
+                if let Some(ref s) = labels.top {
+                    draw_label(0, s);
+                } else if let Some(ref s) = labels.bottom {
+                    draw_label(0, s);
+                }
+            } else {
+                if let Some(ref s) = labels.top {
+                    draw_label(0, s);
+                }
+                if h >= 5
+                    && let Some(ref s) = labels.mid
+                {
+                    draw_label(h / 2, s);
+                }
+                if let Some(ref s) = labels.bottom {
+                    draw_label(h - 1, s);
+                }
+            }
+
+            Rect::new(
+                area.x + Y_AXIS_GUTTER,
+                area.y,
+                area.width - Y_AXIS_GUTTER,
+                area.height,
+            )
+        } else {
+            area
+        };
+
+        let w = plot_area.width as usize;
+        let h = plot_area.height as usize;
         if w == 0 || h == 0 {
             return;
         }
@@ -90,14 +217,31 @@ impl Widget for BrailleGraph<'_> {
         if self.grid {
             let step = (w / 8).max(4);
             let grid_style = Style::default().fg(self.palette.grid());
+            let has_label_at = |r: usize| -> bool {
+                let Some(ref labels) = self.y_labels else {
+                    return false;
+                };
+                if area.width < 20 {
+                    return false;
+                }
+                if h == 1 {
+                    labels.top.is_some() || labels.bottom.is_some()
+                } else {
+                    (r == 0 && labels.top.is_some())
+                        || (h >= 5 && r == h / 2 && labels.mid.is_some())
+                        || (r == h - 1 && labels.bottom.is_some())
+                }
+            };
             for r in 0..h {
                 for q in (0..w).step_by(step) {
-                    let sym = if self.cross_grid && r % 3 == 0 {
+                    let sym = if q == 0 && has_label_at(r) {
+                        "┤"
+                    } else if self.cross_grid && r % 3 == 0 {
                         "┼"
                     } else {
                         "┊"
                     };
-                    buf[(area.x + q as u16, area.y + r as u16)]
+                    buf[(plot_area.x + q as u16, plot_area.y + r as u16)]
                         .set_symbol(sym)
                         .set_style(grid_style);
                 }
@@ -161,7 +305,7 @@ impl Widget for BrailleGraph<'_> {
                         let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
                         let mut tmp = [0u8; 4];
                         let s = ch.encode_utf8(&mut tmp);
-                        buf[(area.x + q as u16, area.y + r as u16)]
+                        buf[(plot_area.x + q as u16, plot_area.y + r as u16)]
                             .set_symbol(s)
                             .set_style(style);
                     }
@@ -239,6 +383,29 @@ mod tests {
             .render(area, &mut flipped);
         let top_right = flipped[(9, 0)].symbol().chars().next().unwrap();
         assert!(('\u{2800}'..='\u{28FF}').contains(&top_right));
+    }
+
+    #[test]
+    fn renders_y_axis_labels_when_wide_enough() {
+        let pal = ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
+        let area = Rect::new(0, 0, 26, 5);
+        let mut buf = Buffer::empty(area);
+
+        BrailleGraph::new(pal)
+            .bounds(0.0, 100.0)
+            .y_labels(YAxisLabels::percent(100.0))
+            .add_series(&[10.0, 50.0, 90.0], pal.accent, true, false)
+            .render(area, &mut buf);
+
+        let row_str = |y: u16| -> String { (0..6).map(|x| buf[(x, y)].symbol()).collect() };
+        assert!(row_str(0).contains("100%"));
+        assert!(row_str(2).contains("50%"));
+        assert!(row_str(4).contains("0%"));
+
+        assert_eq!(format_axis_rate(0.0), "0");
+        assert_eq!(format_axis_rate(16.0 * 1024.0), "16K");
+        assert_eq!(format_axis_rate(2.5 * 1024.0 * 1024.0), "2.5M");
+        assert_eq!(format_axis_rate(25.0 * 1024.0 * 1024.0), "25M");
     }
 
     #[test]

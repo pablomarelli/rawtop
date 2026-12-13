@@ -9,7 +9,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState,
 };
 
-use crate::braille::{BrailleGraph, fractional_bar_spans};
+use crate::braille::{BrailleGraph, Y_AXIS_GUTTER, YAxisLabels, fractional_bar_spans};
 use crate::config::{Config, LayoutPreset, Rgb, ThemePalette, ThemePreset};
 use crate::model::{
     CoreUsage, MemDisplayMode, MemorySnapshot, PressureLevel, ProcessInfo, RingHistory, Snapshot,
@@ -710,7 +710,12 @@ fn render_cpu(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
         .split(g_rows[0]);
     frame.render_widget(Paragraph::new(sub_left), sub_split[0]);
     if g_rows[0].width >= 30 {
-        let win_secs = ((app.interval.as_millis() as usize * (g_rows[1].width as usize * 2)) / 1000).max(1);
+        let plot_cols = if g_rows[1].width >= 20 {
+            g_rows[1].width - Y_AXIS_GUTTER
+        } else {
+            g_rows[1].width
+        };
+        let win_secs = ((app.interval.as_millis() as usize * (plot_cols as usize * 2)) / 1000).max(1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 format!("{win_secs}s"),
@@ -728,6 +733,7 @@ fn render_cpu(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
         let graph = BrailleGraph::new(*pal)
             .bounds(0.0, 100.0)
             .cross_grid(deck)
+            .y_labels(YAxisLabels::percent(100.0))
             .add_series(&total_data, pal.accent, fill, pal.gradient_cpu && fill)
             .add_series(&sys_data, pal.warn, fill, false);
         frame.render_widget(graph, g_rows[1]);
@@ -1114,6 +1120,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
         let graph = BrailleGraph::new(*pal)
             .bounds(0.0, 100.0)
             .cross_grid(deck)
+            .y_labels(YAxisLabels::percent(100.0))
             .add_series(&used_hist, pal.mem_app, false, false)
             .add_series(&press_hist, pal.accent, false, false);
         frame.render_widget(graph, chunks[2]);
@@ -1330,6 +1337,7 @@ fn render_storage(
         let graph = BrailleGraph::new(*pal)
             .bounds(0.0, disk_scale)
             .cross_grid(deck)
+            .y_labels(YAxisLabels::rate(disk_scale))
             .add_series(&r_hist, pal.mem_app, false, false)
             .add_series(&w_hist, pal.danger, false, false);
         frame.render_widget(graph, rows[2]);
@@ -1465,6 +1473,7 @@ fn render_network(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) 
         BrailleGraph::new(*pal)
             .bounds(0.0, rx_max)
             .cross_grid(deck)
+            .y_labels(YAxisLabels::rate(rx_max))
             .add_series(&rx_hist, pal.accent, true, false),
         wave_rows[0],
     );
@@ -1474,6 +1483,7 @@ fn render_network(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) 
                 .bounds(0.0, tx_max)
                 .flip(true)
                 .cross_grid(deck)
+                .y_labels(YAxisLabels::rate_mirrored_bottom(tx_max))
                 .add_series(&tx_hist, pal.warn, true, false),
             wave_rows[1],
         );
@@ -1975,6 +1985,7 @@ fn render_inspector(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette
                 BrailleGraph::new(*pal)
                     .bounds(0.0, max)
                     .cross_grid(deck)
+                    .y_labels(YAxisLabels::percent(max))
                     .add_series(&hist, pal.accent, !deck, false),
                 chunks[next_chunk],
             );
