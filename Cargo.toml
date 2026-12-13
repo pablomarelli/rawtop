@@ -1,0 +1,14 @@
+[package]
+name = "rawtop"
+version = "0.1.0"
+edition = "2024"
+description = "Precision terminal system resource monitor for macOS and Linux"
+
+[dependencies]
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
