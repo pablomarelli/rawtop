@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString, c_int};
 use std::fs;
 use std::mem::MaybeUninit;
 use std::path::Path;
+use std::ptr;
 use std::time::Instant;
 
 use crate::collect::{Collector, UserCache};
 use crate::model::{
     CoreUsage, CpuSnapshot, IoSnapshot, MemoryLabels, MemoryPressure, MemorySnapshot,
-    PressureLevel, ProcessInfo, Snapshot, SystemInfo,
+    PressureLevel, ProcessInfo, Snapshot, StorageMount, SystemInfo,
 };
 
 pub struct LinuxCollector {
@@ -18,6 +19,7 @@ pub struct LinuxCollector {
     prev_tick: Instant,
     prev_cores: Vec<[u64; 3]>,
     prev_proc_ticks: HashMap<(i32, u64), u64>,
+    proc_exe_cache: HashMap<(i32, u64), Option<String>>,
     prev_disk: (u64, u64),
     prev_net: (u64, u64),
 }
@@ -39,6 +41,7 @@ impl LinuxCollector {
             prev_tick: Instant::now(),
             prev_cores,
             prev_proc_ticks: HashMap::new(),
+            proc_exe_cache: HashMap::new(),
             prev_disk,
             prev_net,
         };
@@ -162,19 +165,32 @@ impl LinuxCollector {
     fn collect_io(&mut self, dt_secs: f64) -> IoSnapshot {
         let cur_disk = read_disk_bytes();
         let cur_net = read_net_bytes();
-        let io = if dt_secs > 0.0 {
-            IoSnapshot {
-                disk_read_bps: cur_disk.0.saturating_sub(self.prev_disk.0) as f64 / dt_secs,
-                disk_write_bps: cur_disk.1.saturating_sub(self.prev_disk.1) as f64 / dt_secs,
-                net_rx_bps: cur_net.0.saturating_sub(self.prev_net.0) as f64 / dt_secs,
-                net_tx_bps: cur_net.1.saturating_sub(self.prev_net.1) as f64 / dt_secs,
-            }
+        let rx_delta = cur_net.0.saturating_sub(self.prev_net.0);
+        let tx_delta = cur_net.1.saturating_sub(self.prev_net.1);
+        let (net_iface, net_ip) = read_active_iface();
+        let (disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps) = if dt_secs > 0.0 {
+            (
+                cur_disk.0.saturating_sub(self.prev_disk.0) as f64 / dt_secs,
+                cur_disk.1.saturating_sub(self.prev_disk.1) as f64 / dt_secs,
+                rx_delta as f64 / dt_secs,
+                tx_delta as f64 / dt_secs,
+            )
         } else {
-            IoSnapshot::default()
+            (0.0, 0.0, 0.0, 0.0)
         };
         self.prev_disk = cur_disk;
         self.prev_net = cur_net;
-        io
+        IoSnapshot {
+            disk_read_bps,
+            disk_write_bps,
+            net_rx_bps,
+            net_tx_bps,
+            net_rx_delta_bytes: rx_delta,
+            net_tx_delta_bytes: tx_delta,
+            net_iface,
+            net_ip,
+            mounts: read_mounts(),
+        }
     }
 
     fn collect_processes(&mut self, dt_secs: f64) -> (Vec<ProcessInfo>, usize) {
@@ -227,10 +243,22 @@ impl LinuxCollector {
                 _ => 0.0,
             };
 
+            let exe_path = self
+                .proc_exe_cache
+                .entry(key)
+                .or_insert_with(|| {
+                    fs::read_link(proc_dir.join("exe"))
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .clone();
+
             procs.push(ProcessInfo {
                 pid,
+                start_key: starttime,
                 user,
                 name: comm,
+                exe_path,
                 cpu_pct,
                 mem_primary: rss,
                 mem_secondary: anon,
@@ -240,6 +268,7 @@ impl LinuxCollector {
         }
 
         self.prev_proc_ticks.retain(|k, _| live.contains(k));
+        self.proc_exe_cache.retain(|k, _| live.contains(k));
         (procs, running)
     }
 }
@@ -419,6 +448,7 @@ fn read_memory_pressure(total: u64, avail: u64) -> MemoryPressure {
                         };
                         return MemoryPressure {
                             level,
+                            headroom_pct: (100.0 - avg10).clamp(0.0, 100.0),
                             detail: format!("PSI {avg10:.1}%"),
                         };
                     }
@@ -441,8 +471,93 @@ fn read_memory_pressure(total: u64, avail: u64) -> MemoryPressure {
     };
     MemoryPressure {
         level,
+        headroom_pct: avail_pct.min(100) as f64,
         detail: format!("{avail_pct}% avail"),
     }
+}
+
+fn read_active_iface() -> (String, String) {
+    let mut ipv4s: Vec<(String, String)> = Vec::new();
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: getifaddrs allocates a linked list freed with freeifaddrs below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return ("offline".into(), "-".into());
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: cur is a valid node in the getifaddrs linked list.
+        unsafe {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                let flags = ifa.ifa_flags as c_int;
+                if (*ifa.ifa_addr).sa_family as c_int == libc::AF_INET
+                    && (flags & libc::IFF_LOOPBACK) == 0
+                    && (flags & libc::IFF_UP) != 0
+                    && (flags & libc::IFF_RUNNING) != 0
+                {
+                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let b = sin.sin_addr.s_addr.to_ne_bytes();
+                    ipv4s.push((name, format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])));
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+    }
+    // SAFETY: head was allocated by getifaddrs.
+    unsafe {
+        libc::freeifaddrs(head);
+    }
+    ipv4s
+        .into_iter()
+        .find(|(n, _)| n.starts_with("eth") || n.starts_with("en") || n.starts_with("wl"))
+        .unwrap_or_else(|| ("offline".into(), "-".into()))
+}
+
+fn read_mounts() -> Vec<StorageMount> {
+    let Ok(content) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut seen_devs = HashSet::new();
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(dev), Some(mp), Some(fs_type)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") || !seen_devs.insert(dev) {
+            continue;
+        }
+        let Ok(c_mp) = CString::new(mp) else {
+            continue;
+        };
+        let mut st = MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: c_mp is NUL-terminated and st is valid writable statvfs storage.
+        if unsafe { libc::statvfs(c_mp.as_ptr(), st.as_mut_ptr()) } != 0 {
+            continue;
+        }
+        // SAFETY: statvfs succeeded and populated st.
+        let st = unsafe { st.assume_init() };
+        let frsize = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+        let total = st.f_blocks.saturating_mul(frsize);
+        if total == 0 {
+            continue;
+        }
+        let avail = st.f_bavail.saturating_mul(frsize);
+        mounts.push(StorageMount {
+            mount_point: mp.to_owned(),
+            fs_type: fs_type.to_ascii_uppercase(),
+            total_bytes: total,
+            used_bytes: total.saturating_sub(avail),
+        });
+    }
+    mounts.sort_by(|a, b| {
+        (a.mount_point != "/")
+            .cmp(&(b.mount_point != "/"))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+    mounts
 }
 
 fn read_disk_bytes() -> (u64, u64) {

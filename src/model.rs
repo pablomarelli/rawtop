@@ -70,6 +70,8 @@ impl PressureLevel {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryPressure {
     pub level: PressureLevel,
+    /// Kernel memory headroom percentage (0..100; higher = healthier).
+    pub headroom_pct: f64,
     pub detail: String,
 }
 
@@ -125,18 +127,42 @@ impl MemorySnapshot {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct StorageMount {
+    pub mount_point: String,
+    pub fs_type: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+impl StorageMount {
+    pub fn used_pct(&self) -> f64 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        (self.used_bytes as f64 / self.total_bytes as f64) * 100.0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct IoSnapshot {
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
+    pub net_rx_delta_bytes: u64,
+    pub net_tx_delta_bytes: u64,
+    pub net_iface: String,
+    pub net_ip: String,
+    pub mounts: Vec<StorageMount>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: i32,
+    pub start_key: u64,
     pub user: String,
     pub name: String,
+    pub exe_path: Option<String>,
     pub cpu_pct: f64,
     pub mem_primary: Option<u64>,
     pub mem_secondary: Option<u64>,
@@ -203,7 +229,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone)]
 pub struct RingHistory {
     cap: usize,
-    data: VecDeque<u64>,
+    data: VecDeque<f64>,
 }
 
 impl RingHistory {
@@ -214,15 +240,19 @@ impl RingHistory {
         }
     }
 
-    pub fn push(&mut self, value: u64) {
+    pub fn push(&mut self, value: f64) {
         if self.data.len() == self.cap {
             self.data.pop_front();
         }
         self.data.push_back(value);
     }
 
-    pub fn as_vec(&self) -> Vec<u64> {
+    pub fn as_vec(&self) -> Vec<f64> {
         self.data.iter().copied().collect()
+    }
+
+    pub fn max_value(&self) -> f64 {
+        self.data.iter().copied().fold(0.0_f64, f64::max)
     }
 }
 
@@ -312,9 +342,10 @@ mod tests {
     #[test]
     fn ring_history_respects_capacity() {
         let mut h = RingHistory::new(3);
-        for v in [10, 20, 30, 40] {
+        for v in [10.0, 20.0, 30.0, 40.0] {
             h.push(v);
         }
-        assert_eq!(h.as_vec(), vec![20, 30, 40]);
+        assert_eq!(h.as_vec(), vec![20.0, 30.0, 40.0]);
+        assert_eq!(h.max_value(), 40.0);
     }
 }

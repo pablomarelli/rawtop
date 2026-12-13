@@ -1,4 +1,6 @@
+mod braille;
 mod collect;
+mod config;
 mod model;
 mod ui;
 
@@ -9,34 +11,66 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::collect::{Collector, PlatformCollector};
+use crate::config::{Config, LayoutPreset, ThemePreset};
 use crate::model::{
     SortField, format_bytes, format_bytes_compact, format_rate, format_uptime,
 };
-use crate::ui::{App, InputMode};
+use crate::ui::{App, InputMode, ViewPreset};
 
 struct CliArgs {
     once: bool,
-    interval: Duration,
+    init_config: bool,
+    interval_ms: Option<u64>,
+    layout: Option<LayoutPreset>,
+    theme: Option<ThemePreset>,
+    transparent: Option<bool>,
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
-    let mut once = false;
-    let mut interval_ms: u64 = 1000;
+    let mut cli = CliArgs {
+        once: false,
+        init_config: false,
+        interval_ms: None,
+        layout: None,
+        theme: None,
+        transparent: None,
+    };
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-1" | "--once" => once = true,
+            "-1" | "--once" => cli.once = true,
+            "--init-config" => cli.init_config = true,
+            "--transparent" => cli.transparent = Some(true),
             "-i" | "--interval" => {
                 let raw = args
                     .next()
                     .ok_or_else(|| "missing value for --interval (milliseconds)".to_owned())?;
-                interval_ms = raw
+                let ms = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid interval '{raw}': expected milliseconds"))?;
-                if !(200..=10_000).contains(&interval_ms) {
+                if !(200..=10_000).contains(&ms) {
                     return Err("interval must be between 200 and 10000 ms".to_owned());
                 }
+                cli.interval_ms = Some(ms);
+            }
+            "-l" | "--layout" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "missing value for --layout (classic|deck|cockpit)".to_owned())?;
+                cli.layout = Some(LayoutPreset::parse(&raw).ok_or_else(|| {
+                    format!("unknown layout '{raw}': expected classic, deck, or cockpit")
+                })?);
+            }
+            "-t" | "--theme" => {
+                let raw = args.next().ok_or_else(|| {
+                    "missing value for --theme (obsidian|slate|phosphor|terminal)".to_owned()
+                })?;
+                cli.theme = Some(ThemePreset::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "unknown theme '{raw}': expected obsidian, slate, phosphor, or terminal"
+                    )
+                })?);
             }
             "-h" | "--help" => {
                 print_help();
@@ -46,13 +80,13 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         }
     }
 
-    Ok(Some(CliArgs {
-        once,
-        interval: Duration::from_millis(interval_ms),
-    }))
+    Ok(Some(cli))
 }
 
 fn print_help() {
+    let cfg_path = Config::default_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/rawtop/config.toml".into());
     println!(
         "rawtop - precision system resource monitor for macOS and Linux\n\
          \n\
@@ -60,9 +94,16 @@ fn print_help() {
          \x20   rawtop [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-         \x20   -1, --once             Print one precision snapshot and exit\n\
-         \x20   -i, --interval <MS>    Refresh interval in ms (200..10000, default 1000)\n\
-         \x20   -h, --help             Show this help"
+         \x20   -1, --once                  Print one precision snapshot and exit\n\
+         \x20   -i, --interval <MS>         Refresh interval in ms (200..10000)\n\
+         \x20   -l, --layout <NAME>         Dashboard layout: classic | deck | cockpit\n\
+         \x20   -t, --theme <NAME>          Color theme: obsidian | slate | phosphor | terminal\n\
+         \x20       --transparent           Inherit terminal background\n\
+         \x20       --init-config           Write default config file if not present\n\
+         \x20   -h, --help                  Show this help\n\
+         \n\
+         CONFIG:\n\
+         \x20   {cfg_path}"
     );
 }
 
@@ -76,6 +117,52 @@ fn main() {
         }
     };
 
+    if cli.init_config {
+        let Some(path) = Config::default_path() else {
+            eprintln!("rawtop: cannot determine config path (HOME/XDG_CONFIG_HOME unset)");
+            std::process::exit(1);
+        };
+        if path.exists() {
+            println!("Config already exists: {}", path.display());
+            return;
+        }
+        let mut cfg = Config::default();
+        if let Some(l) = cli.layout {
+            cfg.layout = l;
+        }
+        if let Some(t) = cli.theme {
+            cfg.theme = t;
+        }
+        if let Some(tr) = cli.transparent {
+            cfg.transparent = tr;
+        }
+        if let Some(ms) = cli.interval_ms {
+            cfg.interval_ms = ms;
+        }
+        match cfg.save_to(&path) {
+            Ok(()) => println!("Wrote default config: {}", path.display()),
+            Err(err) => {
+                eprintln!("rawtop: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let (mut cfg, cfg_warning) = Config::load_default();
+    if let Some(l) = cli.layout {
+        cfg.layout = l;
+    }
+    if let Some(t) = cli.theme {
+        cfg.theme = t;
+    }
+    if let Some(tr) = cli.transparent {
+        cfg.transparent = tr;
+    }
+    if let Some(ms) = cli.interval_ms {
+        cfg.interval_ms = ms;
+    }
+
     let mut collector = PlatformCollector::new();
 
     if cli.once {
@@ -86,7 +173,7 @@ fn main() {
         return;
     }
 
-    if let Err(err) = run_tui(collector, cli.interval) {
+    if let Err(err) = run_tui(collector, cfg, cfg_warning) {
         eprintln!("rawtop: {err}");
         std::process::exit(1);
     }
@@ -139,10 +226,22 @@ fn print_once(info: &model::SystemInfo, snap: &model::Snapshot) {
         format_bytes_compact(m.swap_used),
         format_bytes_compact(m.swap_total),
     );
+    if let Some(root) = snap.io.mounts.first() {
+        println!(
+            "Disk:   {} ({}) {} / {} ({:.1}%)   R {} / W {}",
+            root.mount_point,
+            root.fs_type,
+            format_bytes(root.used_bytes),
+            format_bytes(root.total_bytes),
+            root.used_pct(),
+            format_rate(snap.io.disk_read_bps),
+            format_rate(snap.io.disk_write_bps),
+        );
+    }
     println!(
-        "I/O:    Disk R {} / W {}   Net ↓ {} / ↑ {}",
-        format_rate(snap.io.disk_read_bps),
-        format_rate(snap.io.disk_write_bps),
+        "Net:    {} ({})   ↓ {} / ↑ {}",
+        snap.io.net_iface,
+        snap.io.net_ip,
         format_rate(snap.io.net_rx_bps),
         format_rate(snap.io.net_tx_bps),
     );
@@ -190,9 +289,13 @@ fn print_once(info: &model::SystemInfo, snap: &model::Snapshot) {
     }
 }
 
-fn run_tui(mut collector: PlatformCollector, interval: Duration) -> io::Result<()> {
+fn run_tui(
+    mut collector: PlatformCollector,
+    cfg: Config,
+    cfg_warning: Option<String>,
+) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let res = tui_loop(&mut terminal, &mut collector, interval);
+    let res = tui_loop(&mut terminal, &mut collector, cfg, cfg_warning);
     ratatui::restore();
     res
 }
@@ -200,12 +303,16 @@ fn run_tui(mut collector: PlatformCollector, interval: Duration) -> io::Result<(
 fn tui_loop(
     terminal: &mut ratatui::DefaultTerminal,
     collector: &mut PlatformCollector,
-    interval: Duration,
+    cfg: Config,
+    cfg_warning: Option<String>,
 ) -> io::Result<()> {
     // Brief warmup so the very first rendered frame has non-zero CPU/IO readings.
     thread::sleep(Duration::from_millis(120));
     let initial = collector.collect();
-    let mut app = App::new(collector.system_info().clone(), initial, interval);
+    let mut app = App::new(collector.system_info().clone(), initial, cfg);
+    if let Some(warn) = cfg_warning {
+        app.set_status(warn);
+    }
     let mut last_tick = Instant::now();
 
     loop {
@@ -288,7 +395,29 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 if !app.filter.is_empty() {
                     app.filter.clear();
                     app.select_first();
+                } else if app.view != ViewPreset::All {
+                    app.set_view(ViewPreset::All);
                 }
+                false
+            }
+            KeyCode::Char(d @ '0'..='4') => {
+                if let Some(v) = ViewPreset::from_digit(d) {
+                    app.set_view(v);
+                }
+                false
+            }
+            KeyCode::Char('z') => {
+                app.toggle_zoom();
+                false
+            }
+            KeyCode::Char('l') => {
+                let next = app.cycle_layout();
+                persist_pref(app, &format!("Layout: {}", next.display_name()));
+                false
+            }
+            KeyCode::Char('t') => {
+                let next = app.cycle_theme();
+                persist_pref(app, &format!("Theme: {}", next.as_str()));
                 false
             }
             KeyCode::Char('/') => {
@@ -309,6 +438,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
             KeyCode::Char('r') => {
                 app.mem_mode = app.mem_mode.toggle();
+                app.config.mem_mode = app.mem_mode;
                 app.set_status(format!("Memory column: {}", app.active_mem_label()));
                 false
             }
@@ -359,6 +489,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
             _ => false,
         },
+    }
+}
+
+fn persist_pref(app: &mut App, label: &str) {
+    match app.config.save_default() {
+        Ok(path) => app.set_status(format!("{label} (saved to {})", path.display())),
+        Err(err) => app.set_status(format!("{label} (save skipped: {err})")),
     }
 }
 

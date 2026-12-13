@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::collect::{Collector, UserCache};
 use crate::model::{
     CoreTier, CoreUsage, CpuSnapshot, IoSnapshot, MemoryLabels, MemoryPressure, MemorySnapshot,
-    PressureLevel, ProcessInfo, Snapshot, SystemInfo,
+    PressureLevel, ProcessInfo, Snapshot, StorageMount, SystemInfo,
 };
 
 // Mach constants from <mach/host_info.h> and <mach/processor_info.h>
@@ -237,7 +237,7 @@ pub struct MacCollector {
     prev_tick: Instant,
     prev_cores: Vec<[u32; CPU_STATE_MAX]>,
     prev_proc_cpu_ns: HashMap<ProcKey, u64>,
-    proc_name_cache: HashMap<ProcKey, String>,
+    proc_meta_cache: HashMap<ProcKey, (String, Option<String>)>,
     prev_disk: Option<(u64, u64)>,
     prev_net: HashMap<String, (u32, u32)>,
 }
@@ -255,7 +255,7 @@ impl MacCollector {
         let cf_keys = CfKeys::new();
         let prev_cores = read_core_ticks();
         let prev_disk = read_disk_bytes(&cf_keys);
-        let prev_net = read_net_bytes();
+        let (prev_net, _, _) = read_net_state();
 
         let mut collector = Self {
             info,
@@ -265,7 +265,7 @@ impl MacCollector {
             prev_tick: Instant::now(),
             prev_cores,
             prev_proc_cpu_ns: HashMap::new(),
-            proc_name_cache: HashMap::new(),
+            proc_meta_cache: HashMap::new(),
             prev_disk,
             prev_net,
         };
@@ -360,6 +360,7 @@ impl MacCollector {
             Some(pct) => format!("{pct}% free"),
             None => String::new(),
         };
+        let headroom_pct = free_pct.unwrap_or(100).clamp(0, 100) as f64;
 
         MemorySnapshot {
             total: self.info.total_mem_bytes,
@@ -372,7 +373,11 @@ impl MacCollector {
             free,
             swap_total: swap.xsu_total,
             swap_used: swap.xsu_used,
-            pressure: MemoryPressure { level, detail },
+            pressure: MemoryPressure {
+                level,
+                headroom_pct,
+                detail,
+            },
             labels: MemoryLabels {
                 app: "App",
                 wired: "Wired",
@@ -394,7 +399,7 @@ impl MacCollector {
         self.prev_disk = cur_disk;
 
         // shortcut: uses 32-bit if_data byte counters with wrapping_sub, upgrade to NET_RT_IFLIST2 if monitoring >32 Gbps links
-        let cur_net = read_net_bytes();
+        let (cur_net, net_iface, net_ip) = read_net_state();
         let mut rx_delta: u64 = 0;
         let mut tx_delta: u64 = 0;
         for (name, &(rx, tx)) in &cur_net {
@@ -416,6 +421,11 @@ impl MacCollector {
             disk_write_bps,
             net_rx_bps,
             net_tx_bps,
+            net_rx_delta_bytes: rx_delta,
+            net_tx_delta_bytes: tx_delta,
+            net_iface,
+            net_ip,
+            mounts: read_mounts(),
         }
     }
 
@@ -439,10 +449,10 @@ impl MacCollector {
             };
             live_keys.insert(key);
 
-            let name = self
-                .proc_name_cache
+            let (name, exe_path) = self
+                .proc_meta_cache
                 .entry(key)
-                .or_insert_with(|| resolve_proc_name(pid, kp))
+                .or_insert_with(|| resolve_proc_meta(pid, kp))
                 .clone();
             let user = self.users.resolve(kp.uid());
 
@@ -500,8 +510,10 @@ impl MacCollector {
 
             processes.push(ProcessInfo {
                 pid,
+                start_key: start_sec.wrapping_mul(1_000_000).wrapping_add(start_usec),
                 user,
                 name,
+                exe_path,
                 cpu_pct,
                 mem_primary,
                 mem_secondary,
@@ -512,7 +524,7 @@ impl MacCollector {
 
         // Prevent unbounded map growth as short-lived processes exit.
         self.prev_proc_cpu_ns.retain(|k, _| live_keys.contains(k));
-        self.proc_name_cache.retain(|k, _| live_keys.contains(k));
+        self.proc_meta_cache.retain(|k, _| live_keys.contains(k));
 
         (processes, running_procs, restricted_procs)
     }
@@ -766,12 +778,13 @@ unsafe fn cf_dict_i64(dict: CfDictionaryRef, key: CfStringRef) -> Option<i64> {
     }
 }
 
-fn read_net_bytes() -> HashMap<String, (u32, u32)> {
-    let mut result = HashMap::new();
+fn read_net_state() -> (HashMap<String, (u32, u32)>, String, String) {
+    let mut counters = HashMap::new();
+    let mut ipv4s: Vec<(String, String)> = Vec::new();
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list freed with freeifaddrs before returning.
     if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
-        return result;
+        return (counters, String::new(), String::new());
     }
 
     let mut cur = head;
@@ -779,15 +792,24 @@ fn read_net_bytes() -> HashMap<String, (u32, u32)> {
         // SAFETY: cur is a valid node in the getifaddrs linked list.
         unsafe {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null()
-                && !ifa.ifa_data.is_null()
-                && !ifa.ifa_name.is_null()
-                && (*ifa.ifa_addr).sa_family as c_int == libc::AF_LINK
-                && (ifa.ifa_flags as c_int & libc::IFF_LOOPBACK) == 0
-            {
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                let flags = ifa.ifa_flags as c_int;
+                let family = (*ifa.ifa_addr).sa_family as c_int;
                 let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                let data = &*(ifa.ifa_data as *const libc::if_data);
-                result.insert(name, (data.ifi_ibytes, data.ifi_obytes));
+                if (flags & libc::IFF_LOOPBACK) == 0 {
+                    if family == libc::AF_LINK && !ifa.ifa_data.is_null() {
+                        let data = &*(ifa.ifa_data as *const libc::if_data);
+                        counters.insert(name, (data.ifi_ibytes, data.ifi_obytes));
+                    } else if family == libc::AF_INET
+                        && (flags & libc::IFF_UP) != 0
+                        && (flags & libc::IFF_RUNNING) != 0
+                    {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let bytes = sin.sin_addr.s_addr.to_ne_bytes();
+                        let ip = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+                        ipv4s.push((name, ip));
+                    }
+                }
             }
             cur = ifa.ifa_next;
         }
@@ -797,7 +819,69 @@ fn read_net_bytes() -> HashMap<String, (u32, u32)> {
     unsafe {
         libc::freeifaddrs(head);
     }
-    result
+
+    // Prefer physical Ethernet/Wi-Fi interfaces (en*) over tunnels/bridges.
+    let best = ipv4s
+        .iter()
+        .find(|(n, _)| n == "en0")
+        .or_else(|| ipv4s.iter().find(|(n, _)| n.starts_with("en")))
+        .or_else(|| ipv4s.first());
+    let (iface, ip) = match best {
+        Some((n, ip)) => (n.clone(), ip.clone()),
+        None => ("offline".into(), "-".into()),
+    };
+    (counters, iface, ip)
+}
+
+fn read_mounts() -> Vec<StorageMount> {
+    // SAFETY: Passing NULL queries the number of mounted filesystems.
+    let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let cap = (count as usize) + 8;
+    let mut buf = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; cap];
+    let bytes = (cap * size_of::<libc::statfs>()) as c_int;
+    // SAFETY: buf holds `bytes` bytes of writable statfs structs.
+    let filled = unsafe { libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if filled <= 0 {
+        return Vec::new();
+    }
+
+    let mut mounts = Vec::new();
+    for st in &buf[..(filled as usize).min(cap)] {
+        // SAFETY: f_mntonname and f_fstypename are NUL-terminated fixed C char arrays.
+        let mp = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let fs = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .to_ascii_uppercase();
+        if mp != "/" && !mp.starts_with("/Volumes/") {
+            continue;
+        }
+        let bsize = st.f_bsize as u64;
+        let total = st.f_blocks.saturating_mul(bsize);
+        if total == 0 {
+            continue;
+        }
+        // On APFS, `/` is a read-only snapshot sharing the container with `/System/Volumes/Data`.
+        // `total - avail` accurately reflects container usage (matching Finder & Disk Utility).
+        let avail = st.f_bavail.saturating_mul(bsize);
+        let used = total.saturating_sub(avail);
+        mounts.push(StorageMount {
+            mount_point: mp,
+            fs_type: fs,
+            total_bytes: total,
+            used_bytes: used,
+        });
+    }
+    mounts.sort_by(|a, b| {
+        (a.mount_point != "/")
+            .cmp(&(b.mount_point != "/"))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+    mounts
 }
 
 fn list_kinfo_procs() -> Vec<KinfoProcRaw> {
@@ -884,7 +968,7 @@ fn read_proc_rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     }
 }
 
-fn resolve_proc_name(pid: i32, kp: &KinfoProcRaw) -> String {
+fn resolve_proc_meta(pid: i32, kp: &KinfoProcRaw) -> (String, Option<String>) {
     // Prefer executable basename from proc_pidpath so names aren't truncated at 16 chars.
     let mut path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: path_buf is PROC_PIDPATHINFO_MAXSIZE bytes long.
@@ -897,21 +981,21 @@ fn resolve_proc_name(pid: i32, kp: &KinfoProcRaw) -> String {
     };
     if n > 0 {
         let slice = &path_buf[..(n as usize).min(path_buf.len())];
-        let path_str = String::from_utf8_lossy(slice);
-        if let Some(base) = Path::new(path_str.as_ref())
+        let path_str = String::from_utf8_lossy(slice).into_owned();
+        if let Some(base) = Path::new(&path_str)
             .file_name()
             .and_then(|s| s.to_str())
             && !base.is_empty()
         {
-            return base.to_owned();
+            return (base.to_owned(), Some(path_str));
         }
     }
 
     let comm = kp.comm();
     if !comm.is_empty() {
-        return comm;
+        return (comm, None);
     }
-    format!("pid-{pid}")
+    (format!("pid-{pid}"), None)
 }
 
 fn sysctl_struct<T: Default>(name: &str) -> Option<T> {
