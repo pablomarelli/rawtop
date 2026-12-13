@@ -1110,7 +1110,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
             .cross_grid(deck)
             .y_labels(YAxisLabels::percent(100.0))
             .y_right_labels(YAxisLabels::bytes(mem.total))
-            .add_series(&used_hist, pal.mem_app, false, false)
+            .add_series(&used_hist, pal.mem_app, true, false)
             .add_series(&press_hist, pal.accent, false, false);
         frame.render_widget(graph, chunks[2]);
     }
