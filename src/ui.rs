@@ -40,11 +40,11 @@ pub enum ViewPreset {
 impl ViewPreset {
     pub fn from_digit(d: char) -> Option<Self> {
         match d {
-            '0' => Some(Self::All),
-            '1' => Some(Self::Cpu),
-            '2' => Some(Self::Memory),
-            '3' => Some(Self::IoNet),
-            '4' => Some(Self::Processes),
+            '1' => Some(Self::All),
+            '2' => Some(Self::Cpu),
+            '3' => Some(Self::Memory),
+            '4' => Some(Self::IoNet),
+            '5' => Some(Self::Processes),
             _ => None,
         }
     }
@@ -2056,11 +2056,11 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
             } else {
                 let mut left_spans = Vec::new();
                 let presets = [
-                    (ViewPreset::All, "0 All"),
-                    (ViewPreset::Cpu, "1 CPU"),
-                    (ViewPreset::Memory, "2 Mem"),
-                    (ViewPreset::IoNet, "3 I/O"),
-                    (ViewPreset::Processes, "4 Proc"),
+                    (ViewPreset::All, "1 All"),
+                    (ViewPreset::Cpu, "2 CPU"),
+                    (ViewPreset::Memory, "3 Mem"),
+                    (ViewPreset::IoNet, "4 I/O"),
+                    (ViewPreset::Processes, "5 Proc"),
                 ];
                 for (vp, lbl) in presets {
                     let active = app.view == vp;
@@ -2353,7 +2353,11 @@ mod tests {
             assert!(compact.contains("rust-analyzer"));
         }
 
-        // Verify all 5 presets render cleanly.
+        // Verify all 5 presets and 1-5 digit mapping render cleanly.
+        assert_eq!(ViewPreset::from_digit('1'), Some(ViewPreset::All));
+        assert_eq!(ViewPreset::from_digit('2'), Some(ViewPreset::Cpu));
+        assert_eq!(ViewPreset::from_digit('5'), Some(ViewPreset::Processes));
+        assert_eq!(ViewPreset::from_digit('0'), None);
         let mut app = sample_app(LayoutPreset::Deck, ThemePreset::Slate);
         for preset in [
             ViewPreset::Cpu,
@@ -2364,6 +2368,8 @@ mod tests {
             app.set_view(preset);
             let out = render_to_string(&mut app, 120, 32);
             assert!(out.contains("rawtop"));
+            assert!(out.contains("1 All"));
+            assert!(out.contains("5 Proc"));
         }
 
         let tiny = render_to_string(&mut app, 35, 10);

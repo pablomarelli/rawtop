@@ -400,7 +400,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 }
                 false
             }
-            KeyCode::Char(d @ '0'..='4') => {
+            KeyCode::Char(d @ '1'..='5') => {
                 if let Some(v) = ViewPreset::from_digit(d) {
                     app.set_view(v);
                 }
