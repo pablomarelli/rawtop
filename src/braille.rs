@@ -25,9 +25,31 @@ pub struct YAxisLabels {
     pub bottom: Option<String>,
 }
 
-pub const Y_AXIS_GUTTER: u16 = 6; // 5-char right-aligned label + 1-char gap
+pub const Y_AXIS_GUTTER: u16 = 6; // 5-char label + left gap or right tick
 
 impl YAxisLabels {
+    fn at_row(&self, row: usize, height: usize) -> Option<&str> {
+        if height == 1 {
+            self.top.as_deref().or(self.bottom.as_deref())
+        } else if row == 0 {
+            self.top.as_deref()
+        } else if height >= 5 && row == height / 2 {
+            self.mid.as_deref()
+        } else if row == height - 1 {
+            self.bottom.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn bytes(total_bytes: u64) -> Self {
+        Self {
+            top: Some(format_axis_bytes(total_bytes)),
+            mid: Some(format_axis_bytes(total_bytes / 2)),
+            bottom: Some("0".into()),
+        }
+    }
+
     pub fn percent(max_pct: f64) -> Self {
         let max_pct = max_pct.max(1.0);
         Self {
@@ -51,6 +73,20 @@ impl YAxisLabels {
             mid: Some(format_axis_rate(max_bps * 0.5)),
             bottom: Some(format_axis_rate(max_bps)),
         }
+    }
+}
+
+fn format_axis_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".into();
+    }
+    let unit = (bytes.ilog2() / 10) as usize;
+    let suffix = ['B', 'K', 'M', 'G', 'T', 'P', 'E'][unit];
+    let value = bytes as f64 / (1u64 << (unit * 10)) as f64;
+    if value >= 100.0 || (value - value.round()).abs() < 0.05 {
+        format!("{value:.0}{suffix}")
+    } else {
+        format!("{value:.1}{suffix}")
     }
 }
 
@@ -95,6 +131,7 @@ pub struct BrailleGraph<'a> {
     pub grid: bool,
     pub cross_grid: bool,
     pub y_labels: Option<YAxisLabels>,
+    pub y_right_labels: Option<YAxisLabels>,
     pub palette: ThemePalette,
 }
 
@@ -108,6 +145,7 @@ impl<'a> BrailleGraph<'a> {
             grid: true,
             cross_grid: false,
             y_labels: None,
+            y_right_labels: None,
             palette,
         }
     }
@@ -130,6 +168,11 @@ impl<'a> BrailleGraph<'a> {
 
     pub fn y_labels(mut self, labels: YAxisLabels) -> Self {
         self.y_labels = Some(labels);
+        self
+    }
+
+    pub fn y_right_labels(mut self, labels: YAxisLabels) -> Self {
+        self.y_right_labels = Some(labels);
         self
     }
 
@@ -156,92 +199,48 @@ impl Widget for BrailleGraph<'_> {
             return;
         }
 
-        // Reserve a crisp 6-cell left gutter for Y-axis references when the chart is wide enough.
-        let plot_area = if let Some(ref labels) = self.y_labels
-            && area.width >= 20
-        {
-            let h = area.height as usize;
-            let label_style = Style::default().fg(self.palette.dim.to_color());
-            let mut draw_label = |row: usize, text: &str| {
-                let fitted: String = if text.chars().count() > 5 {
-                    text.chars().take(5).collect()
-                } else {
-                    format!("{text:>5}")
-                };
-                let y = area.y + row as u16;
-                for (i, ch) in fitted.chars().enumerate() {
-                    let mut tmp = [0u8; 4];
-                    buf[(area.x + i as u16, y)]
-                        .set_symbol(ch.encode_utf8(&mut tmp))
-                        .set_style(label_style);
-                }
-            };
-
-            if h == 1 {
-                if let Some(ref s) = labels.top {
-                    draw_label(0, s);
-                } else if let Some(ref s) = labels.bottom {
-                    draw_label(0, s);
-                }
-            } else {
-                if let Some(ref s) = labels.top {
-                    draw_label(0, s);
-                }
-                if h >= 5
-                    && let Some(ref s) = labels.mid
-                {
-                    draw_label(h / 2, s);
-                }
-                if let Some(ref s) = labels.bottom {
-                    draw_label(h - 1, s);
-                }
-            }
-
-            Rect::new(
-                area.x + Y_AXIS_GUTTER,
-                area.y,
-                area.width - Y_AXIS_GUTTER,
-                area.height,
-            )
-        } else {
-            area
-        };
+        let left = self.y_labels.as_ref().filter(|_| area.width >= 20);
+        let min_width = if left.is_some() { 28 } else { 20 };
+        let right = self
+            .y_right_labels
+            .as_ref()
+            .filter(|_| area.width >= min_width);
+        let mut plot_area = area;
+        if left.is_some() {
+            plot_area.x += Y_AXIS_GUTTER;
+            plot_area.width -= Y_AXIS_GUTTER;
+        }
+        if right.is_some() {
+            plot_area.width -= Y_AXIS_GUTTER;
+        }
 
         let w = plot_area.width as usize;
         let h = plot_area.height as usize;
-        if w == 0 || h == 0 {
-            return;
-        }
-
-        // Draw subtle background grid guides first.
-        if self.grid {
-            let step = (w / 8).max(4);
-            let grid_style = Style::default().fg(self.palette.grid());
-            let has_label_at = |r: usize| -> bool {
-                let Some(ref labels) = self.y_labels else {
-                    return false;
-                };
-                if area.width < 20 {
-                    return false;
-                }
-                if h == 1 {
-                    labels.top.is_some() || labels.bottom.is_some()
-                } else {
-                    (r == 0 && labels.top.is_some())
-                        || (h >= 5 && r == h / 2 && labels.mid.is_some())
-                        || (r == h - 1 && labels.bottom.is_some())
-                }
-            };
-            for r in 0..h {
+        let step = (w / 8).max(4);
+        let grid_style = Style::default().fg(self.palette.grid());
+        let label_style = Style::default().fg(self.palette.dim.to_color());
+        for r in 0..h {
+            let y = area.y + r as u16;
+            let left_label = left.and_then(|labels| labels.at_row(r, h));
+            if let Some(text) = left_label {
+                buf.set_stringn(area.x, y, format!("{text:>5}"), 5, label_style);
+            }
+            if let Some(text) = right.and_then(|labels| labels.at_row(r, h)) {
+                // Keep the newest sample visible by placing the tick outside the plot.
+                let x = plot_area.right();
+                buf[(x, y)].set_symbol("├").set_style(grid_style);
+                buf.set_stringn(x + 1, y, text, 5, label_style);
+            }
+            if self.grid {
                 for q in (0..w).step_by(step) {
-                    let sym = if q == 0 && has_label_at(r) {
+                    let sym = if q == 0 && left_label.is_some() {
                         "┤"
                     } else if self.cross_grid && r % 3 == 0 {
                         "┼"
                     } else {
                         "┊"
                     };
-                    buf[(plot_area.x + q as u16, plot_area.y + r as u16)]
+                    buf[(plot_area.x + q as u16, y)]
                         .set_symbol(sym)
                         .set_style(grid_style);
                 }
@@ -361,7 +360,8 @@ mod tests {
 
     #[test]
     fn renders_braille_dots_right_aligned_and_mirrored() {
-        let pal = ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
+        let pal =
+            ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
         let area = Rect::new(0, 0, 10, 4);
         let mut buf = Buffer::empty(area);
 
@@ -387,7 +387,8 @@ mod tests {
 
     #[test]
     fn renders_y_axis_labels_when_wide_enough() {
-        let pal = ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
+        let pal =
+            ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
         let area = Rect::new(0, 0, 26, 5);
         let mut buf = Buffer::empty(area);
 
@@ -409,12 +410,65 @@ mod tests {
     }
 
     #[test]
+    fn byte_labels_fit_five_cells() {
+        let labels = YAxisLabels::bytes(1536 << 30);
+        assert_eq!(labels.top.as_deref(), Some("1.5T"));
+        assert_eq!(labels.mid.as_deref(), Some("768G"));
+        assert_eq!(format_axis_bytes(512 << 20), "512M");
+        assert_eq!(format_axis_bytes((24 << 30) - 1), "24G");
+        assert_eq!(format_axis_bytes(0), "0");
+        for bit in 1..=64 {
+            assert!(format_axis_bytes(u64::MAX >> (64 - bit)).len() <= 5);
+        }
+    }
+
+    #[test]
+    fn right_ticks_follow_labels_and_leave_newest_sample_visible() {
+        let pal =
+            ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
+        let area = Rect::new(0, 0, 28, 5);
+        let mut buf = Buffer::empty(area);
+        BrailleGraph::new(pal)
+            .y_labels(YAxisLabels::percent(100.0))
+            .y_right_labels(YAxisLabels::bytes(24 << 30))
+            .add_series(&[100.0], pal.accent, true, false)
+            .render(area, &mut buf);
+
+        let edge = |y| -> String { (21..28).map(|x| buf[(x, y)].symbol()).collect() };
+        assert_eq!(edge(0), "⢸├24G  ");
+        assert_eq!(edge(1), "⢸      ");
+        assert_eq!(edge(2), "⢸├12G  ");
+        assert_eq!(edge(3), "⢸      ");
+        assert_eq!(edge(4), "⢸├0    ");
+    }
+
+    #[test]
+    fn narrow_chart_keeps_only_left_axis() {
+        let pal =
+            ThemePalette::for_preset(ThemePreset::Obsidian, false, &ColorOverrides::default());
+        let area = Rect::new(0, 0, 27, 2);
+        let mut buf = Buffer::empty(area);
+        BrailleGraph::new(pal)
+            .y_labels(YAxisLabels::percent(100.0))
+            .y_right_labels(YAxisLabels::bytes(24 << 30))
+            .add_series(&[100.0], pal.accent, true, false)
+            .render(area, &mut buf);
+
+        assert_eq!(buf[(6, 0)].symbol(), "┤");
+        assert_eq!(buf[(26, 0)].symbol(), "⢸");
+        assert!(!buf.content().iter().any(|cell| cell.symbol() == "├"));
+    }
+
+    #[test]
     fn fractional_bar_always_matches_exact_width() {
         let pal = ThemePalette::for_preset(ThemePreset::Slate, false, &ColorOverrides::default());
         for ratio in [0.0, 0.05, 0.37, 0.5, 0.99, 1.0, 1.5] {
             let spans = fractional_bar_spans(ratio, 12, pal.accent, &pal);
             let total_chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-            assert_eq!(total_chars, 12, "ratio {ratio} produced width {total_chars}");
+            assert_eq!(
+                total_chars, 12,
+                "ratio {ratio} produced width {total_chars}"
+            );
         }
     }
 }

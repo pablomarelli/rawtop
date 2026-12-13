@@ -1093,7 +1093,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
     frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
     if show_graph && chunks.len() >= 3 {
-        let sub_left = Line::from(vec![
+        let legend = Line::from(vec![
             Span::styled("Used %", Style::default().fg(pal.mem_app.to_color())),
             Span::raw("   "),
             Span::styled(
@@ -1101,19 +1101,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
                 Style::default().fg(pal.accent.to_color()),
             ),
         ]);
-        let sub_split = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(14)])
-            .split(chunks[1]);
-        frame.render_widget(Paragraph::new(sub_left), sub_split[0]);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "0-100%",
-                Style::default().fg(pal.dim.to_color()),
-            )))
-            .alignment(Alignment::Right),
-            sub_split[1],
-        );
+        frame.render_widget(Paragraph::new(legend), chunks[1]);
 
         let used_hist = app.mem_used_history.as_vec();
         let press_hist = app.mem_pressure_history.as_vec();
@@ -1121,6 +1109,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App, pal: &ThemePalette) {
             .bounds(0.0, 100.0)
             .cross_grid(deck)
             .y_labels(YAxisLabels::percent(100.0))
+            .y_right_labels(YAxisLabels::bytes(mem.total))
             .add_series(&used_hist, pal.mem_app, false, false)
             .add_series(&press_hist, pal.accent, false, false);
         frame.render_widget(graph, chunks[2]);
